@@ -32,7 +32,17 @@ jobs:
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           "$sdkmanager" --licenses < <(yes)
           "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
-      - run: gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
+      - name: Run Android unit tests and lint
+        run: |
+          gradle --no-daemon testDebugUnitTest lintDebug
+          test -n "$(find app/build/test-results/testDebugUnitTest -maxdepth 1 -name 'TEST-*.xml' -print -quit)"
+      - name: Build and verify the debug APK
+        run: |
+          gradle --no-daemon assembleDebug
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+            sha256sum "$apk"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: macrofit-health-sync-debug

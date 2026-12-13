@@ -4,12 +4,14 @@ import android.app.Activity
 import android.os.Bundle
 import android.widget.*
 import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.metadata.Metadata
+import androidx.health.connect.client.records.metadata.DataOrigin
+import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Mass
 import androidx.work.*
@@ -26,6 +28,13 @@ import java.util.concurrent.TimeUnit
 private const val API = "https://srkmqaprzqgvwsnzofhi.supabase.co"
 private const val ANON = "sb_publishable_-27XgckckbIlYF5gCEcnJA_XKw1kvNA"
 private const val PREFS = "macrofit_auth"
+private const val SYNC_STATE = "macrofit_sync_state"
+private const val LEGACY_APPROVAL = "positional_cleanup_approved_owner"
+private const val LEGACY_COMPLETE = "positional_cleanup_complete_owner"
+private const val PRE_14_FIRST_SYNC = "pre14_first_sync_owner"
+internal enum class LegacyAction { MIGRATE, START_WITHOUT_MIGRATION }
+internal data class LegacyApproval(val account: String, val action: LegacyAction)
+private class LegacyActionRequired(message: String) : IllegalStateException(message)
 
 private object TokenStore {
     private const val ALIAS = "macrofit_refresh_key"
@@ -83,7 +92,7 @@ class MainActivity : ComponentActivity() {
         fun run(label: String, task: suspend () -> String) {
             status.text = label
             scope.launch {
-                status.text = try { withContext(Dispatchers.IO) { task() } } catch (e: CancellationException) { throw e } catch (e: Exception) { "Sync or account operation failed. Check sign-in, permissions and network." }
+                status.text = try { withContext(Dispatchers.IO) { task() } } catch (e: CancellationException) { throw e } catch (e: LegacyActionRequired) { e.message.orEmpty() } catch (e: Exception) { "Sync or account operation failed. Check sign-in, permissions and network." }
             }
         }
         button("Email me a sign-in link") { val address = email.text.toString().trim(); run("Requesting link...") { Api.sendCode(address) } }
@@ -106,13 +115,45 @@ class MainActivity : ComponentActivity() {
         button("Sign out") {
             WorkManager.getInstance(this).cancelUniqueWork("macrofit-health-sync")
             otp.text.clear()
-            run("Signing out...") { SyncEngine.exclusive { TokenStore.clear(this); "Signed out. Existing Health Connect records retained." } }
+            run("Signing out...") {
+                SyncEngine.exclusive {
+                    TokenStore.clear(this)
+                    check(getSharedPreferences(SYNC_STATE, 0).edit().remove(LEGACY_APPROVAL).commit())
+                    "Signed out. Existing Health Connect records retained."
+                }
+            }
         }
         button("Last successful sync") {
             val time = getSharedPreferences(PREFS, 0).getLong("last_sync", 0)
             status.text = if (time == 0L) "No successful sync recorded." else java.text.DateFormat.getDateTimeInstance().format(java.util.Date(time))
         }
         button("Sync Now") { run("Syncing...") { SyncEngine.sync(this) } }
+        button("Set up sync for older versions of MacroFit") {
+            val owner = getSharedPreferences(SYNC_STATE, 0).getString("account", null)
+            if (owner == null) {
+                status.text = "Sign in before setting up migration."
+            } else if (android.os.Build.VERSION.SDK_INT >= 34) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Replace old MacroFit nutrition copies?")
+                    .setMessage("This removes nutrition copies written by the old MacroFit app on this phone, including entries no longer in the connected journal. It will not delete entries from other apps or the cloud journal. Continue only if the old copies are yours and this is the same MacroFit account.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Replace old copies") { _, _ ->
+                        run("Updating old MacroFit records...") {
+                            SyncEngine.sync(this, LegacyApproval(owner, LegacyAction.MIGRATE))
+                        }
+                    }.show()
+            } else {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Only start if you have not synced before")
+                    .setMessage("This Android version cannot reliably find all older MacroFit records. Nothing will be removed. Only start if no earlier copy of MacroFit has synced to this Health Connect profile. Otherwise migrate on Android 14 or later before syncing.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("I have never synced") { _, _ ->
+                        run("Starting first sync...") {
+                            SyncEngine.sync(this, LegacyApproval(owner, LegacyAction.START_WITHOUT_MIGRATION))
+                        }
+                    }.show()
+            }
+        }
         button("Enable automatic sync") {
             val work = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
@@ -222,8 +263,40 @@ object Api {
 object SyncEngine {
     private val mutex = Mutex()
     suspend fun <T> exclusive(block: suspend () -> T): T = mutex.withLock { block() }
-    suspend fun sync(context: android.content.Context): String = mutex.withLock { syncLocked(context) }
-    private suspend fun syncLocked(context: android.content.Context): String {
+    internal suspend fun sync(
+        context: android.content.Context, approval: LegacyApproval? = null, foreground: Boolean = true
+    ): String = mutex.withLock { syncLocked(context, approval, foreground) }
+
+    private suspend fun scanPositionalRecords(
+        client: HealthConnectClient, packageName: String, knownV2Ids: Set<String>
+    ): Set<String> {
+        val oldIds = mutableSetOf<String>()
+        val visited = mutableSetOf<String>()
+        var token: String? = null
+        do {
+            val response = client.readRecords(ReadRecordsRequest(
+                recordType = NutritionRecord::class,
+                timeRangeFilter = TimeRangeFilter.before(Instant.ofEpochMilli(Long.MAX_VALUE)),
+                dataOriginFilter = setOf(DataOrigin(packageName)),
+                pageSize = 500,
+                pageToken = token
+            ))
+            for (record in response.records) {
+                val metadata = record.metadata
+                val source = metadata.dataOrigin.packageName
+                val clientId = metadata.clientRecordId
+                if (source == packageName && clientId?.startsWith("macrofit-v2-") == true && clientId !in knownV2Ids) {
+                    throw LegacyActionRequired("Old MacroFit records from an unverified installation were found. Sync paused without deleting them.")
+                }
+                LegacyNutritionMigration.cleanupRecordId(packageName, source, clientId, metadata.id)?.let(oldIds::add)
+            }
+            token = response.pageToken?.takeIf { it.isNotEmpty() }
+            token?.let { check(visited.add(it)) { "Health Connect repeated a page token" } }
+        } while (token != null)
+        return oldIds
+    }
+
+    private suspend fun syncLocked(context: android.content.Context, approval: LegacyApproval?, foreground: Boolean): String {
         require(HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE) { "Health Connect unavailable" }
         val client = HealthConnectClient.getOrCreate(context)
         require(client.permissionController.getGrantedPermissions().contains(HealthPermission.getWritePermission(NutritionRecord::class))) { "Grant nutrition permission first" }
@@ -231,9 +304,37 @@ object SyncEngine {
         val zone = ZoneId.systemDefault()
         var count = 0
         val records = mutableListOf<NutritionRecord>()
-        val prefs = context.getSharedPreferences("macrofit_sync_state", 0)
-        val legacyIds = mutableListOf<String>()
+        val prefs = context.getSharedPreferences(SYNC_STATE, 0)
+        val account = checkNotNull(prefs.getString("account", null))
+        if (approval != null && !LegacyNutritionMigration.hasConsent(account, approval.account)) {
+            throw LegacyActionRequired("The connected account changed. Review the setup again.")
+        }
         val previous = JSONObject(prefs.getString("records", "{}") ?: "{}")
+        val pending = JSONObject(prefs.getString("pending", "{}") ?: "{}")
+        val fullScan = android.os.Build.VERSION.SDK_INT >= 34 &&
+            prefs.getString(LEGACY_COMPLETE, null) != account
+        val positionalIds = if (fullScan) {
+            if (!foreground) throw LegacyActionRequired("Open MacroFit and finish the first sync before automatic sync.")
+            val known = previous.keys().asSequence().toSet() + pending.keys().asSequence().toSet()
+            val ids = scanPositionalRecords(client, context.packageName, known)
+            if (ids.isNotEmpty()) {
+                if (approval?.action == LegacyAction.MIGRATE) {
+                    check(prefs.edit().putString(LEGACY_APPROVAL, account).commit())
+                }
+                if (!LegacyNutritionMigration.hasConsent(account, prefs.getString(LEGACY_APPROVAL, null))) {
+                    throw LegacyActionRequired("Older MacroFit nutrition copies were found. Sync paused. Review the older-version setup first.")
+                }
+            }
+            ids
+        } else {
+            if (android.os.Build.VERSION.SDK_INT < 34 && prefs.getString(PRE_14_FIRST_SYNC, null) != account) {
+                if (approval?.action != LegacyAction.START_WITHOUT_MIGRATION) {
+                    throw LegacyActionRequired("This Android version cannot check all old records. Review the older-version setup before syncing.")
+                }
+                check(prefs.edit().putString(PRE_14_FIRST_SYNC, account).commit())
+            }
+            emptySet()
+        }
         val next = JSONObject()
         val occurrences = mutableMapOf<String, Int>()
         val version = maxOf(System.currentTimeMillis(), prefs.getLong("version", 0) + 1)
@@ -244,7 +345,6 @@ object SyncEngine {
             for ((index, meal) in listOf("breakfast", "lunch", "dinner", "snack").withIndex()) {
                 val items = day.optJSONArray(meal) ?: continue
                 for (i in 0 until items.length()) {
-                    legacyIds.add("macrofit-$date-$meal-$i")
                     val item = items.optJSONObject(i) ?: continue
                     val calories = item.optDouble("calories", Double.NaN)
                     if (!calories.isFinite() || calories <= 0) continue
@@ -282,24 +382,25 @@ object SyncEngine {
             }
         }
         // Persist pending IDs before writing, so a failed or interrupted sync can reconcile them.
-        val pending = JSONObject(prefs.getString("pending", "{}") ?: "{}")
         for (id in next.keys()) pending.put(id, true)
         check(prefs.edit().putString("pending", pending.toString()).commit())
         for (batch in records.chunked(100)) client.insertRecords(batch)
         val stale = (previous.keys().asSequence().toList() + pending.keys().asSequence().toList()).distinct().filter { !next.has(it) }
         for (batch in stale.chunked(100)) client.deleteRecords(NutritionRecord::class, emptyList(), batch)
-        // Remove legacy IDs corresponding to current journal positions only.
-        if (!prefs.getBoolean("legacy_migrated", false)) {
-            for (batch in legacyIds.chunked(100)) client.deleteRecords(NutritionRecord::class, emptyList(), batch)
+        for (batch in positionalIds.chunked(100)) {
+            client.deleteRecords(NutritionRecord::class, batch, emptyList())
         }
-        check(prefs.edit().putString("records", next.toString()).putBoolean("legacy_migrated", true).remove("pending").commit())
+        val completed = prefs.edit().putString("records", next.toString()).remove("pending")
+        if (fullScan) completed.putString(LEGACY_COMPLETE, account).remove(LEGACY_APPROVAL)
+        check(completed.commit())
         context.getSharedPreferences(PREFS, 0).edit().putLong("last_sync", System.currentTimeMillis()).apply()
         return "Updated $count food records; removed ${stale.size} obsolete records. Verify in Samsung Health."
     }
 }
 class SyncWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = try { SyncEngine.sync(applicationContext); Result.success() }
+    override suspend fun doWork(): Result = try { SyncEngine.sync(applicationContext, foreground = false); Result.success() }
     catch (e: CancellationException) { throw e }
+    catch (_: LegacyActionRequired) { Result.success() }
     catch (_: IllegalArgumentException) { Result.failure() }
     catch (_: IllegalStateException) { Result.failure() }
     catch (_: Exception) { if (runAttemptCount >= 3) Result.failure() else Result.retry() }
