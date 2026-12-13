@@ -1,0 +1,80 @@
+name: Health Sync validation
+on:
+  pull_request:
+    paths:
+      - 'android-health-sync/**'
+      - '.github/workflows/health-sync-validation.yml'
+      - 'cloud-sync.js'
+      - 'tests/cloud-sync.test.js'
+      - 'supabase-schema.sql'
+      - 'tests/supabase-schema-audit.sql'
+      - 'tests/supabase-schema-local.test.sql'
+  push:
+    branches: ['fix/health-sync-reliability']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: macrofit_ci_only
+          POSTGRES_DB: macrofit_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d macrofit_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: android-health-sync
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test web account isolation with synthetic journals
+        working-directory: .
+        run: node tests/cloud-sync.test.js
+      - name: Verify checked-in Supabase schema on disposable PostgreSQL
+        working-directory: .
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: macrofit_ci_only
+          PGDATABASE: macrofit_test
+        run: psql -X -v ON_ERROR_STOP=1 -f tests/supabase-schema-local.test.sql
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Install Android SDK 36 using the runner's command-line tools
+        shell: bash
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK is not installed on this runner}}"
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          "$sdkmanager" --licenses < <(yes)
+          "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Run Android unit tests and lint
+        run: |
+          gradle --no-daemon testDebugUnitTest lintDebug
+          test -n "$(find app/build/test-results/testDebugUnitTest -maxdepth 1 -name 'TEST-*.xml' -print -quit)"
+      - name: Build and verify the debug APK
+        run: |
+          gradle --no-daemon assembleDebug
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+            sha256sum "$apk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macrofit-health-sync-debug
+          path: android-health-sync/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
