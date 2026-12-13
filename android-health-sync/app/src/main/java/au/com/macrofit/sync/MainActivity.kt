@@ -196,16 +196,26 @@ object Api {
         val refreshToken = result.getString("refresh_token")
         val session = JSONObject(request("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refreshToken)))
         require(session.getJSONObject("user").getString("email").equals(email.trim(), ignoreCase = true)) { "Account email does not match" }
+        val account = session.getJSONObject("user").getString("id")
+        val state = context.getSharedPreferences("macrofit_sync_state", 0)
+        val owner = state.getString("account", null)
+        require(owner == null || owner == account) { "This installation is linked to another account." }
+        check(state.edit().putString("account", account).commit())
         TokenStore.save(context, session.getString("refresh_token"))
         return "Signed in."
     }
     fun journal(context: android.content.Context): JSONObject {
-        val p = context.getSharedPreferences(PREFS, 0)
         val refresh = TokenStore.read(context) ?: error("Sign in first")
         val auth = JSONObject(request("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refresh)))
+        val account = auth.getJSONObject("user").getString("id")
+        require(account.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid account identifier" }
+        val state = context.getSharedPreferences("macrofit_sync_state", 0)
+        val owner = state.getString("account", null)
+        require(owner == null || owner == account) { "This installation is linked to another account." }
+        check(state.edit().putString("account", account).commit())
         TokenStore.save(context, auth.getString("refresh_token"))
-        val rows = JSONArray(request("GET", "/rest/v1/macrofit_journals?select=journal&limit=1", token = auth.getString("access_token")))
-        require(rows.length() > 0) { "No cloud journal. Sync MacroFit website first." }
+        val rows = JSONArray(request("GET", "/rest/v1/macrofit_journals?select=journal&user_id=eq.$account&limit=2", token = auth.getString("access_token")))
+        require(rows.length() == 1) { "No cloud journal. Sync MacroFit website first." }
         return rows.getJSONObject(0).getJSONObject("journal")
     }
 }
@@ -247,7 +257,7 @@ object SyncEngine {
                     val id = "macrofit-v2-$identity-$occurrence"
                     val signature = "$start:$fingerprint"
                     next.put(id, signature)
-                    if (previous.optString(id) == signature) continue
+                    if (previous.optString(id) == signature && !prefs.contains("pending")) continue
                     val record = NutritionRecord(
                         startTime = start, endTime = start.plusSeconds(60),
                         startZoneOffset = zone.rules.getOffset(start), endZoneOffset = zone.rules.getOffset(start),
