@@ -4,6 +4,10 @@ on:
     paths:
       - 'android-health-sync/**'
       - '.github/workflows/health-sync-validation.yml'
+      - 'cloud-sync.js'
+      - 'tests/cloud-sync.test.js'
+      - 'supabase-schema.sql'
+      - 'tests/supabase-schema-audit.sql'
   push:
     branches: ['fix/health-sync-reliability']
 permissions:
@@ -16,6 +20,9 @@ jobs:
         working-directory: android-health-sync
     steps:
       - uses: actions/checkout@v4
+      - name: Test web account isolation with synthetic journals
+        working-directory: .
+        run: node tests/cloud-sync.test.js
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

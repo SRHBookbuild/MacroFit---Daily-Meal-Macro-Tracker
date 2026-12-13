@@ -181,16 +181,19 @@ object Api {
     private fun request(method: String, path: String, body: JSONObject? = null, token: String? = null): String {
         val c = (URL(API + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method; connectTimeout = 12000; readTimeout = 12000
+            instanceFollowRedirects = false
             setRequestProperty("apikey", ANON)
             setRequestProperty("Content-Type", "application/json")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) { doOutput = true; outputStream.use { it.write(body.toString().toByteArray()) } }
         }
-        val code = c.responseCode
-        val result = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-        c.disconnect()
-        if (code !in 200..299) error("Server returned HTTP $code: ${result.take(150)}")
-        return result
+        return try {
+            val code = c.responseCode
+            check(code in 200..299) { "Supabase request failed (HTTP $code)" }
+            c.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            c.disconnect()
+        }
     }
     fun sendCode(email: String): String {
         require(email.contains("@")) { "Enter a valid email" }
@@ -217,8 +220,12 @@ object Api {
         } else {
             // Magic-link emails commonly contain token= rather than token_hash=.
             // GET the original verify URL without following the redirect to the website.
-            require(uri.getQueryParameter("token") != null) { "Sign-in link has no token" }
-            val conn = (URL(link).openConnection() as HttpURLConnection).apply {
+            val token = uri.getQueryParameter("token")?.takeIf { it.isNotBlank() }
+                ?: error("Sign-in link has no token")
+            val verifyUrl = android.net.Uri.parse("$API/auth/v1/verify").buildUpon()
+                .appendQueryParameter("token", token)
+                .appendQueryParameter("type", type).build().toString()
+            val conn = (URL(verifyUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 12000; readTimeout = 12000
                 setRequestProperty("apikey", ANON)
