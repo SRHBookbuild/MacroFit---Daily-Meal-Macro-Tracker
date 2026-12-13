@@ -8,6 +8,7 @@ on:
       - 'tests/cloud-sync.test.js'
       - 'supabase-schema.sql'
       - 'tests/supabase-schema-audit.sql'
+      - 'tests/supabase-schema-local.test.sql'
   push:
     branches: ['fix/health-sync-reliability']
 permissions:
@@ -15,6 +16,19 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: macrofit_ci_only
+          POSTGRES_DB: macrofit_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd 'pg_isready -U postgres -d macrofit_test'
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: android-health-sync
@@ -23,6 +37,15 @@ jobs:
       - name: Test web account isolation with synthetic journals
         working-directory: .
         run: node tests/cloud-sync.test.js
+      - name: Verify checked-in Supabase schema on disposable PostgreSQL
+        working-directory: .
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: macrofit_ci_only
+          PGDATABASE: macrofit_test
+        run: psql -X -v ON_ERROR_STOP=1 -f tests/supabase-schema-local.test.sql
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
