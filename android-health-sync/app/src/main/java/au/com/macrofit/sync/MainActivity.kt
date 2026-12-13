@@ -14,6 +14,8 @@ import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Mass
 import androidx.work.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.json.JSONArray
 import java.net.HttpURLConnection
@@ -50,8 +52,18 @@ class MainActivity : ComponentActivity() {
                 status.text = try { withContext(Dispatchers.IO) { task() } } catch (e: Exception) { "Error: ${e.message}" }
             }
         }
-        button("Email me a sign-in link") { run("Requesting link...") { Api.sendCode(email.text.toString()) } }
-        button("Sign in with pasted link") { run("Signing in...") { Api.verify(this, email.text.toString(), otp.text.toString()) } }
+        button("Email me a sign-in link") { val address = email.text.toString().trim(); run("Requesting link...") { Api.sendCode(address) } }
+        button("Sign in with pasted link") {
+            val address = email.text.toString().trim()
+            val link = otp.text.toString()
+            scope.launch {
+                status.text = "Signing in..."
+                try {
+                    status.text = withContext(Dispatchers.IO) { Api.verify(this@MainActivity, address, link) }
+                    otp.text.clear()
+                } catch (e: Exception) { status.text = "Sign-in failed. Request a fresh link and check your email." }
+            }
+        }
         button("Grant Health Connect permission") {
             if (HealthConnectClient.getSdkStatus(this) == HealthConnectClient.SDK_AVAILABLE)
                 permission.launch(setOf(HealthPermission.getWritePermission(NutritionRecord::class)))
@@ -138,7 +150,10 @@ object Api {
                 JSONObject().put("refresh_token", refresh)
             } finally { conn.disconnect() }
         }
-        context.getSharedPreferences(PREFS, 0).edit().putString("refresh", result.getString("refresh_token")).apply()
+        val refreshToken = result.getString("refresh_token")
+        val session = JSONObject(request("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refreshToken)))
+        require(session.getJSONObject("user").getString("email").equals(email.trim(), ignoreCase = true)) { "Account email does not match" }
+        context.getSharedPreferences(PREFS, 0).edit().putString("refresh", session.getString("refresh_token")).apply()
         return "Signed in."
     }
     fun journal(context: android.content.Context): JSONObject {
@@ -152,7 +167,9 @@ object Api {
     }
 }
 object SyncEngine {
-    suspend fun sync(context: android.content.Context): String {
+    private val mutex = Mutex()
+    suspend fun sync(context: android.content.Context): String = mutex.withLock { syncLocked(context) }
+    private suspend fun syncLocked(context: android.content.Context): String {
         require(HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE) { "Health Connect unavailable" }
         val client = HealthConnectClient.getOrCreate(context)
         require(client.permissionController.getGrantedPermissions().contains(HealthPermission.getWritePermission(NutritionRecord::class))) { "Grant nutrition permission first" }
@@ -191,10 +208,14 @@ object SyncEngine {
                 }
             }
         }
+        context.getSharedPreferences(PREFS, 0).edit().putLong("last_sync", System.currentTimeMillis()).apply()
         return "Sent $count food records to Health Connect. Verify in Samsung Health."
     }
 }
 class SyncWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try { SyncEngine.sync(applicationContext); Result.success() }
-    catch (_: Exception) { Result.retry() }
+    catch (e: CancellationException) { throw e }
+    catch (_: IllegalArgumentException) { Result.failure() }
+    catch (_: IllegalStateException) { Result.failure() }
+    catch (_: Exception) { if (runAttemptCount >= 3) Result.failure() else Result.retry() }
 }
