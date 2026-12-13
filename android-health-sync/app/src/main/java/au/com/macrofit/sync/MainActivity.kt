@@ -232,6 +232,7 @@ object SyncEngine {
         var count = 0
         val records = mutableListOf<NutritionRecord>()
         val prefs = context.getSharedPreferences("macrofit_sync_state", 0)
+        val legacyIds = mutableListOf<String>()
         val previous = JSONObject(prefs.getString("records", "{}") ?: "{}")
         val next = JSONObject()
         val occurrences = mutableMapOf<String, Int>()
@@ -243,6 +244,7 @@ object SyncEngine {
             for ((index, meal) in listOf("breakfast", "lunch", "dinner", "snack").withIndex()) {
                 val items = day.optJSONArray(meal) ?: continue
                 for (i in 0 until items.length()) {
+                    legacyIds.add("macrofit-$date-$meal-$i")
                     val item = items.optJSONObject(i) ?: continue
                     val calories = item.optDouble("calories", Double.NaN)
                     if (!calories.isFinite() || calories <= 0) continue
@@ -286,7 +288,11 @@ object SyncEngine {
         for (batch in records.chunked(100)) client.insertRecords(batch)
         val stale = (previous.keys().asSequence().toList() + pending.keys().asSequence().toList()).distinct().filter { !next.has(it) }
         for (batch in stale.chunked(100)) client.deleteRecords(NutritionRecord::class, emptyList(), batch)
-        check(prefs.edit().putString("records", next.toString()).remove("pending").commit())
+        // Remove legacy IDs corresponding to current journal positions only.
+        if (!prefs.getBoolean("legacy_migrated", false)) {
+            for (batch in legacyIds.chunked(100)) client.deleteRecords(NutritionRecord::class, emptyList(), batch)
+        }
+        check(prefs.edit().putString("records", next.toString()).putBoolean("legacy_migrated", true).remove("pending").commit())
         context.getSharedPreferences(PREFS, 0).edit().putLong("last_sync", System.currentTimeMillis()).apply()
         return "Updated $count food records; removed ${stale.size} obsolete records. Verify in Samsung Health."
     }
