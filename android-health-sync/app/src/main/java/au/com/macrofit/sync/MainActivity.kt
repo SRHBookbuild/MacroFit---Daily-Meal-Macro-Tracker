@@ -27,6 +27,40 @@ private const val API = "https://srkmqaprzqgvwsnzofhi.supabase.co"
 private const val ANON = "sb_publishable_-27XgckckbIlYF5gCEcnJA_XKw1kvNA"
 private const val PREFS = "macrofit_auth"
 
+private object TokenStore {
+    private const val ALIAS = "macrofit_refresh_key"
+    private fun key(): javax.crypto.SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+        return javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+            init(android.security.keystore.KeyGenParameterSpec.Builder(ALIAS,
+                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build())
+        }.generateKey()
+    }
+    fun save(context: android.content.Context, token: String) {
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key())
+        val encoded = android.util.Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        check(context.getSharedPreferences(PREFS, 0).edit().putString("encrypted_refresh", encoded).remove("refresh").commit())
+    }
+    fun read(context: android.content.Context): String? {
+        val p = context.getSharedPreferences(PREFS, 0)
+        val encoded = p.getString("encrypted_refresh", null)
+        if (encoded == null) {
+            val old = p.getString("refresh", null) ?: return null
+            save(context, old)
+            return old
+        }
+        val bytes = android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
+    }
+    fun clear(context: android.content.Context) {
+        check(context.getSharedPreferences(PREFS, 0).edit().remove("refresh").remove("encrypted_refresh").remove("last_sync").commit())
+    }
+}
 class MainActivity : ComponentActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var status: TextView
@@ -49,7 +83,7 @@ class MainActivity : ComponentActivity() {
         fun run(label: String, task: suspend () -> String) {
             status.text = label
             scope.launch {
-                status.text = try { withContext(Dispatchers.IO) { task() } } catch (e: Exception) { "Error: ${e.message}" }
+                status.text = try { withContext(Dispatchers.IO) { task() } } catch (e: CancellationException) { throw e } catch (e: Exception) { "Sync or account operation failed. Check sign-in, permissions and network." }
             }
         }
         button("Email me a sign-in link") { val address = email.text.toString().trim(); run("Requesting link...") { Api.sendCode(address) } }
@@ -59,7 +93,7 @@ class MainActivity : ComponentActivity() {
             scope.launch {
                 status.text = "Signing in..."
                 try {
-                    status.text = withContext(Dispatchers.IO) { Api.verify(this@MainActivity, address, link) }
+                    status.text = withContext(Dispatchers.IO) { SyncEngine.exclusive { Api.verify(this@MainActivity, address, link) } }
                     otp.text.clear()
                 } catch (e: Exception) { status.text = "Sign-in failed. Request a fresh link and check your email." }
             }
@@ -68,6 +102,15 @@ class MainActivity : ComponentActivity() {
             if (HealthConnectClient.getSdkStatus(this) == HealthConnectClient.SDK_AVAILABLE)
                 permission.launch(setOf(HealthPermission.getWritePermission(NutritionRecord::class)))
             else status.text = "Health Connect unavailable on this device"
+        }
+        button("Sign out") {
+            WorkManager.getInstance(this).cancelUniqueWork("macrofit-health-sync")
+            otp.text.clear()
+            run("Signing out...") { SyncEngine.exclusive { TokenStore.clear(this); "Signed out. Existing Health Connect records retained." } }
+        }
+        button("Last successful sync") {
+            val time = getSharedPreferences(PREFS, 0).getLong("last_sync", 0)
+            status.text = if (time == 0L) "No successful sync recorded." else java.text.DateFormat.getDateTimeInstance().format(java.util.Date(time))
         }
         button("Sync Now") { run("Syncing...") { SyncEngine.sync(this) } }
         button("Enable automatic sync") {
@@ -153,14 +196,14 @@ object Api {
         val refreshToken = result.getString("refresh_token")
         val session = JSONObject(request("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refreshToken)))
         require(session.getJSONObject("user").getString("email").equals(email.trim(), ignoreCase = true)) { "Account email does not match" }
-        context.getSharedPreferences(PREFS, 0).edit().putString("refresh", session.getString("refresh_token")).apply()
+        TokenStore.save(context, session.getString("refresh_token"))
         return "Signed in."
     }
     fun journal(context: android.content.Context): JSONObject {
         val p = context.getSharedPreferences(PREFS, 0)
-        val refresh = p.getString("refresh", null) ?: error("Sign in first")
+        val refresh = TokenStore.read(context) ?: error("Sign in first")
         val auth = JSONObject(request("POST", "/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", refresh)))
-        p.edit().putString("refresh", auth.getString("refresh_token")).apply()
+        TokenStore.save(context, auth.getString("refresh_token"))
         val rows = JSONArray(request("GET", "/rest/v1/macrofit_journals?select=journal&limit=1", token = auth.getString("access_token")))
         require(rows.length() > 0) { "No cloud journal. Sync MacroFit website first." }
         return rows.getJSONObject(0).getJSONObject("journal")
@@ -168,6 +211,7 @@ object Api {
 }
 object SyncEngine {
     private val mutex = Mutex()
+    suspend fun <T> exclusive(block: suspend () -> T): T = mutex.withLock { block() }
     suspend fun sync(context: android.content.Context): String = mutex.withLock { syncLocked(context) }
     private suspend fun syncLocked(context: android.content.Context): String {
         require(HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE) { "Health Connect unavailable" }
@@ -176,6 +220,7 @@ object SyncEngine {
         val days = Api.journal(context).getJSONObject("days")
         val zone = ZoneId.systemDefault()
         var count = 0
+        val records = mutableListOf<NutritionRecord>()
         for (date in days.keys()) {
             val day = days.optJSONObject(date) ?: continue
             val parsed = try { LocalDate.parse(date) } catch (_: Exception) { continue }
@@ -186,7 +231,8 @@ object SyncEngine {
                     val calories = item.optDouble("calories", Double.NaN)
                     if (!calories.isFinite() || calories <= 0) continue
                     val start = parsed.atTime(8 + index * 4, 0).atZone(zone).toInstant().plusSeconds(i.toLong() * 60)
-                    fun grams(key: String) = Mass.grams(item.optDouble(key, 0.0).coerceAtLeast(0.0))
+                    fun amount(key: String) = item.optDouble(key, 0.0).let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
+                    fun grams(key: String) = Mass.grams(amount(key))
                     val record = NutritionRecord(
                         startTime = start, endTime = start.plusSeconds(60),
                         startZoneOffset = zone.rules.getOffset(start), endZoneOffset = zone.rules.getOffset(start),
@@ -200,14 +246,15 @@ object SyncEngine {
                         energy = Energy.kilocalories(calories),
                         protein = grams("protein"), totalCarbohydrate = grams("carbs"), totalFat = grams("fat"),
                         sugar = grams("sugar"), saturatedFat = grams("satFat"),
-                        sodium = Mass.grams(item.optDouble("sodium", 0.0).coerceAtLeast(0.0) / 1000.0),
-                        metadata = Metadata.manualEntry(clientRecordId = "macrofit-$date-$meal-$i", clientRecordVersion = item.toString().hashCode().toLong().and(0xffffffffL))
+                        sodium = Mass.grams(amount("sodium") / 1000.0),
+                        metadata = Metadata.manualEntry(clientRecordId = "macrofit-$date-$meal-$i", clientRecordVersion = System.currentTimeMillis())
                     )
-                    client.insertRecords(listOf(record))
+                    records.add(record)
                     count++
                 }
             }
         }
+        for (batch in records.chunked(100)) client.insertRecords(batch)
         context.getSharedPreferences(PREFS, 0).edit().putLong("last_sync", System.currentTimeMillis()).apply()
         return "Sent $count food records to Health Connect. Verify in Samsung Health."
     }
