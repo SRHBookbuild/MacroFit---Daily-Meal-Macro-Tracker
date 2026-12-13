@@ -221,6 +221,12 @@ object SyncEngine {
         val zone = ZoneId.systemDefault()
         var count = 0
         val records = mutableListOf<NutritionRecord>()
+        val prefs = context.getSharedPreferences("macrofit_sync_state", 0)
+        val previous = JSONObject(prefs.getString("records", "{}") ?: "{}")
+        val next = JSONObject()
+        val occurrences = mutableMapOf<String, Int>()
+        val version = maxOf(System.currentTimeMillis(), prefs.getLong("version", 0) + 1)
+        check(prefs.edit().putLong("version", version).commit())
         for (date in days.keys()) {
             val day = days.optJSONObject(date) ?: continue
             val parsed = try { LocalDate.parse(date) } catch (_: Exception) { continue }
@@ -233,6 +239,15 @@ object SyncEngine {
                     val start = parsed.atTime(8 + index * 4, 0).atZone(zone).toInstant().plusSeconds(i.toLong() * 60)
                     fun amount(key: String) = item.optDouble(key, 0.0).let { if (it.isFinite()) it.coerceAtLeast(0.0) else 0.0 }
                     fun grams(key: String) = Mass.grams(amount(key))
+                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(item.toString().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
+                    val identity = "$date-$meal-$fingerprint"
+                    val occurrence = occurrences.getOrDefault(identity, 0)
+                    occurrences[identity] = occurrence + 1
+                    val id = "macrofit-v2-$identity-$occurrence"
+                    val signature = "$start:$fingerprint"
+                    next.put(id, signature)
+                    if (previous.optString(id) == signature) continue
                     val record = NutritionRecord(
                         startTime = start, endTime = start.plusSeconds(60),
                         startZoneOffset = zone.rules.getOffset(start), endZoneOffset = zone.rules.getOffset(start),
@@ -247,16 +262,23 @@ object SyncEngine {
                         protein = grams("protein"), totalCarbohydrate = grams("carbs"), totalFat = grams("fat"),
                         sugar = grams("sugar"), saturatedFat = grams("satFat"),
                         sodium = Mass.grams(amount("sodium") / 1000.0),
-                        metadata = Metadata.manualEntry(clientRecordId = "macrofit-$date-$meal-$i", clientRecordVersion = System.currentTimeMillis())
+                        metadata = Metadata.manualEntry(clientRecordId = id, clientRecordVersion = version)
                     )
                     records.add(record)
                     count++
                 }
             }
         }
+        // Persist pending IDs before writing, so a failed or interrupted sync can reconcile them.
+        val pending = JSONObject(prefs.getString("pending", "{}") ?: "{}")
+        for (id in next.keys()) pending.put(id, true)
+        check(prefs.edit().putString("pending", pending.toString()).commit())
         for (batch in records.chunked(100)) client.insertRecords(batch)
+        val stale = (previous.keys().asSequence().toList() + pending.keys().asSequence().toList()).distinct().filter { !next.has(it) }
+        for (batch in stale.chunked(100)) client.deleteRecords(NutritionRecord::class, emptyList(), batch)
+        check(prefs.edit().putString("records", next.toString()).remove("pending").commit())
         context.getSharedPreferences(PREFS, 0).edit().putLong("last_sync", System.currentTimeMillis()).apply()
-        return "Sent $count food records to Health Connect. Verify in Samsung Health."
+        return "Updated $count food records; removed ${stale.size} obsolete records. Verify in Samsung Health."
     }
 }
 class SyncWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
